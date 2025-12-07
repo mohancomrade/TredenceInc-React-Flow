@@ -9,6 +9,9 @@ import { apiClient } from "../lib/apiClient";
 import { Button } from "primereact/button";
 import { useFlow } from "./hooks/useFlow";
 import { templates } from "../constants/templates";
+import TestingPanel from "./components/TestingPanel";
+import { useWorkflowExecution } from "./hooks/useWorkflowExecution";
+import UnsavedChangesDialog from "./components/UnsavedChangesDialog";
 
 
 const nodeTypes = {
@@ -22,16 +25,74 @@ const FlowCanvas = React.memo(({ nodes, edges, formData, setFormData }: { nodes:
     const [canvasNodes, setCanvasNodes, onNodesChange] = useNodesState<Node>([]);
     const [canvasEdges, setCanvasEdges, onEdgesChange] = useEdgesState<Edge>([]);
     const [isSavingPositionData, setIsSavingPositionData] = useState(false);
+    const [isSandboxVisible, setIsSandboxVisible] = useState(false);
+    const [showUnsavedDialog, setShowUnsavedDialog] = useState(false);
+    const [pendingNavigation, setPendingNavigation] = useState<(() => void) | null>(null);
+
+    // Track saved state to detect unsaved changes
+    const savedStateRef = useRef<{ nodes: Node[]; edges: Edge[]; formData: any }>({
+        nodes: [],
+        edges: [],
+        formData: {},
+    });
 
     // Track the last connection validation result for toast notification
     const lastConnectionValidation = useRef<{ isValid: boolean; message: string } | null>(null);
     const isInitialLoad = useRef(false);
 
+    // Workflow execution
+    const {
+        executionState,
+        logs,
+        nodeStates,
+        executeWorkflow,
+        pauseExecution,
+        resumeExecution,
+        stopExecution,
+        resetExecution,
+        clearLogs,
+    } = useWorkflowExecution({
+        nodes: canvasNodes,
+        edges: canvasEdges,
+        onNodeStatusChange: (nodeId, status) => {
+            setCanvasNodes((prevNodes) =>
+                prevNodes.map((node) =>
+                    node.id === nodeId
+                        ? { ...node, data: { ...node.data, executionStatus: status } }
+                        : node
+                )
+            );
+        },
+    });
+
+    const isInitialDataLoaded = useRef(false);
+
     useEffect(() => {
         setCanvasNodes(nodes);
         setCanvasEdges(edges);
+        
+        // Initialize saved state when data is first loaded from API
+        if (!isInitialDataLoaded.current && (nodes.length > 0 || edges.length > 0 || Object.keys(formData).length > 0)) {
+            savedStateRef.current = {
+                nodes: JSON.parse(JSON.stringify(nodes)),
+                edges: JSON.parse(JSON.stringify(edges)),
+                formData: JSON.parse(JSON.stringify(formData)),
+            };
+            isInitialDataLoaded.current = true;
+        }
+    }, [nodes, edges, formData]);
 
-    }, [nodes, edges]);
+    // Update node execution status when nodeStates change
+    useEffect(() => {
+        setCanvasNodes((prevNodes) =>
+            prevNodes.map((node) => {
+                const executionState = nodeStates.get(node.id);
+                return executionState
+                    ? { ...node, data: { ...node.data, executionStatus: executionState.status } }
+                    : { ...node, data: { ...node.data, executionStatus: undefined } };
+            })
+        );
+    }, [nodeStates, setCanvasNodes]);
 
     useEffect(() => {
         if (isInitialLoad.current || canvasNodes.length === 0) return;
@@ -39,10 +100,31 @@ const FlowCanvas = React.memo(({ nodes, edges, formData, setFormData }: { nodes:
         reactflow.fitView({ padding: 0.1, maxZoom: 1.5, minZoom: 0.5, duration: 800, nodes: canvasNodes });
     }, [isInitialLoad.current, canvasNodes]);
 
+    // Check if there are unsaved changes
+    const hasUnsavedChanges = useCallback(() => {
+        const saved = savedStateRef.current;
+        const currentNodesStr = JSON.stringify(canvasNodes.map(n => ({ id: n.id, type: n.type, position: n.position, data: n.data })));
+        const savedNodesStr = JSON.stringify(saved.nodes.map(n => ({ id: n.id, type: n.type, position: n.position, data: n.data })));
+        const currentEdgesStr = JSON.stringify(canvasEdges);
+        const savedEdgesStr = JSON.stringify(saved.edges);
+        const currentFormDataStr = JSON.stringify(formData);
+        const savedFormDataStr = JSON.stringify(saved.formData);
+
+        return currentNodesStr !== savedNodesStr || 
+               currentEdgesStr !== savedEdgesStr || 
+               currentFormDataStr !== savedFormDataStr;
+    }, [canvasNodes, canvasEdges, formData]);
+
     const updatePositionData = async () => {
         setIsSavingPositionData(true);
         try {
             await apiClient.put(API_ENDPOINTS.POSITIONS + `/1`, { id: 1, nodes: canvasNodes, edges: canvasEdges, formData: formData });
+            // Update saved state after successful save
+            savedStateRef.current = {
+                nodes: JSON.parse(JSON.stringify(canvasNodes)),
+                edges: JSON.parse(JSON.stringify(canvasEdges)),
+                formData: JSON.parse(JSON.stringify(formData)),
+            };
             toast.success('Position data saved successfully');
         } catch (error: any) {
             const errorMessage = error instanceof Error ? error.message : "Failed to save position data";
@@ -51,6 +133,39 @@ const FlowCanvas = React.memo(({ nodes, edges, formData, setFormData }: { nodes:
             setIsSavingPositionData(false);
         }
     }
+
+    // Handle browser refresh/navigation
+    useEffect(() => {
+        const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+            if (hasUnsavedChanges()) {
+                e.preventDefault();
+                e.returnValue = ''; // Chrome requires returnValue to be set
+                return ''; // For older browsers
+            }
+        };
+
+        window.addEventListener('beforeunload', handleBeforeUnload);
+
+        return () => {
+            window.removeEventListener('beforeunload', handleBeforeUnload);
+        };
+    }, [hasUnsavedChanges]);
+
+    const handleConfirmLeave = () => {
+        setShowUnsavedDialog(false);
+        if (pendingNavigation) {
+            pendingNavigation();
+            setPendingNavigation(null);
+        } else {
+            // Allow browser refresh
+            window.location.reload();
+        }
+    };
+
+    const handleCancelLeave = () => {
+        setShowUnsavedDialog(false);
+        setPendingNavigation(null);
+    };
 
     const onDragOver = useCallback((event: React.DragEvent) => {
         event.preventDefault();
@@ -115,12 +230,18 @@ const FlowCanvas = React.memo(({ nodes, edges, formData, setFormData }: { nodes:
     }, []);
 
     return (
-        <div className="w-full h-full">
+        <div className="w-full h-full relative">
+            {hasUnsavedChanges() && (
+                <div className="absolute top-2 left-1/2 transform -translate-x-1/2 z-50 bg-yellow-500 text-white px-4 py-2 rounded-md shadow-lg flex items-center gap-2">
+                    <i className="pi pi-exclamation-triangle"></i>
+                    <span className="text-sm font-medium">You have unsaved changes</span>
+                </div>
+            )}
             <ReactFlow fitViewOptions={{ padding: 0.1, maxZoom: 1.5, minZoom: 0.5, duration: 800 }} panOnScroll={true} zoomOnPinch={true} zoomOnScroll={false} panOnDrag={true} onDragOver={onDragOver} onDrop={onDrop} nodeTypes={nodeTypes} nodes={canvasNodes} edges={canvasEdges} onEdgesChange={onEdgesChange} onConnect={onConnect} isValidConnection={isValidConnection} onNodesChange={onNodesChange} onConnectEnd={onConnectEnd}>
                 <Background variant={BackgroundVariant.Dots} gap={12} size={1} />
                 <Controls />
                 <MiniMap pannable zoomable />
-                <Panel position="top-center">
+                <Panel position="top-center" className="w-full">
                     <div className="flex gap-2 bg-white p-2 rounded-md">
                         {
                             templates.map((template) => (
@@ -155,13 +276,50 @@ const FlowCanvas = React.memo(({ nodes, edges, formData, setFormData }: { nodes:
                             onAutoLayout();
                         }} />
                         <Button type="button" label="Export" onClick={onExport} />
-                        <Button type="button" label="Save" onClick={updatePositionData}
+                        <Button 
+                            type="button" 
+                            label="Save" 
+                            onClick={updatePositionData}
                             loading={isSavingPositionData}
                             disabled={isSavingPositionData}
+                            severity={hasUnsavedChanges() ? "warning" : undefined}
+                            icon={hasUnsavedChanges() ? "pi pi-exclamation-triangle" : "pi pi-save"}
+                        />
+                        <Button 
+                            type="button" 
+                            label="Sandbox" 
+                            icon="pi pi-play-circle"
+                            onClick={() => setIsSandboxVisible(true)}
+                            severity="info"
                         />
                     </div>
                 </Panel>
             </ReactFlow>
+            <TestingPanel
+                visible={isSandboxVisible}
+                onHide={() => setIsSandboxVisible(false)}
+                executionState={executionState}
+                logs={logs}
+                onStart={executeWorkflow}
+                onPause={pauseExecution}
+                onResume={resumeExecution}
+                onStop={stopExecution}
+                onReset={() => {
+                    resetExecution();
+                    setCanvasNodes((prevNodes) =>
+                        prevNodes.map((node) => ({
+                            ...node,
+                            data: { ...node.data, executionStatus: undefined },
+                        }))
+                    );
+                }}
+                onClearLogs={clearLogs}
+            />
+            <UnsavedChangesDialog
+                visible={showUnsavedDialog}
+                onConfirm={handleConfirmLeave}
+                onCancel={handleCancelLeave}
+            />
         </div>
     )
 })
