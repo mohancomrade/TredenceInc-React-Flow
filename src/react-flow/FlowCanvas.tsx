@@ -21,9 +21,10 @@ const nodeTypes = {
 const FlowCanvas = React.memo(({ nodes, edges, formData, setFormData }: { nodes: Node[], edges: Edge[], formData: any, setFormData: (data: any) => void }) => {
 
     const reactflow = useReactFlow();
-    const { onAutoLayout, onExport, onImport } = useFlow(formData, setFormData);
     const [canvasNodes, setCanvasNodes, onNodesChange] = useNodesState<Node>([]);
     const [canvasEdges, setCanvasEdges, onEdgesChange] = useEdgesState<Edge>([]);
+    const skipNextSync = useRef(false);
+    const { onAutoLayout, onExport, onImport } = useFlow(formData, setFormData, setCanvasNodes, setCanvasEdges, skipNextSync);
     const [isSavingPositionData, setIsSavingPositionData] = useState(false);
     const [isSandboxVisible, setIsSandboxVisible] = useState(false);
     const [showUnsavedDialog, setShowUnsavedDialog] = useState(false);
@@ -68,6 +69,12 @@ const FlowCanvas = React.memo(({ nodes, edges, formData, setFormData }: { nodes:
     const isInitialDataLoaded = useRef(false);
 
     useEffect(() => {
+        // Skip sync if we just imported nodes (to prevent overwriting imported nodes)
+        if (skipNextSync.current) {
+            skipNextSync.current = false;
+            return;
+        }
+        
         setCanvasNodes(nodes);
         setCanvasEdges(edges);
         
