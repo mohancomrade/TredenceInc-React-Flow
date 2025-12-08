@@ -67,6 +67,8 @@ const FlowCanvas = React.memo(({ nodes, edges, formData, setFormData }: { nodes:
     });
 
     const isInitialDataLoaded = useRef(false);
+    const previousNodesRef = useRef<Node[]>([]);
+    const previousEdgesRef = useRef<Edge[]>([]);
 
     useEffect(() => {
         // Skip sync if we just imported nodes (to prevent overwriting imported nodes)
@@ -75,17 +77,25 @@ const FlowCanvas = React.memo(({ nodes, edges, formData, setFormData }: { nodes:
             return;
         }
         
-        setCanvasNodes(nodes);
-        setCanvasEdges(edges);
+        // Only sync if props actually changed from parent (not just a re-render)
+        const nodesChanged = JSON.stringify(nodes) !== JSON.stringify(previousNodesRef.current);
+        const edgesChanged = JSON.stringify(edges) !== JSON.stringify(previousEdgesRef.current);
         
-        // Initialize saved state when data is first loaded from API
-        if (!isInitialDataLoaded.current && (nodes.length > 0 || edges.length > 0 || Object.keys(formData).length > 0)) {
-            savedStateRef.current = {
-                nodes: JSON.parse(JSON.stringify(nodes)),
-                edges: JSON.parse(JSON.stringify(edges)),
-                formData: JSON.parse(JSON.stringify(formData)),
-            };
-            isInitialDataLoaded.current = true;
+        if (nodesChanged || edgesChanged || !isInitialDataLoaded.current) {
+            setCanvasNodes(nodes);
+            setCanvasEdges(edges);
+            previousNodesRef.current = nodes;
+            previousEdgesRef.current = edges;
+            
+            // Initialize saved state when data is first loaded from API
+            if (!isInitialDataLoaded.current && (nodes.length > 0 || edges.length > 0 || Object.keys(formData).length > 0)) {
+                savedStateRef.current = {
+                    nodes: JSON.parse(JSON.stringify(nodes)),
+                    edges: JSON.parse(JSON.stringify(edges)),
+                    formData: JSON.parse(JSON.stringify(formData)),
+                };
+                isInitialDataLoaded.current = true;
+            }
         }
     }, [nodes, edges, formData]);
 

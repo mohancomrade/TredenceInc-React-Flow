@@ -1,8 +1,7 @@
 import { Sidebar } from "primereact/sidebar";
 import { useFlowCanvasStore } from "../../react-flow/store/flow-canvas.store";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useCallback } from "react";
 import { formConfigurations } from "../../constants/formconfigurations";
-import { toast } from "react-hot-toast";
 import { useReactFlow, type Node } from "reactflow";
 import { InputText } from "primereact/inputtext";
 import { Dropdown } from "primereact/dropdown";
@@ -157,13 +156,17 @@ const FormRenderer = ({ field, control, errors, onFieldChange, processType }: { 
                         control={control}
                         render={({ field: formField }) => (
                             <InputNumber
-                                {...formField}
+                                value={formField.value ?? null}
                                 placeholder={field.placeholder}
                                 className={fieldError ? "p-invalid w-full" : "w-full"}
                                 onValueChange={(e) => {
-                                    formField.onChange(e.value);
-                                    onFieldChange?.(fieldName, e.value);
+                                    // InputNumber returns { value: number | null }
+                                    const numValue = e.value !== null && e.value !== undefined ? Number(e.value) : null;
+                                    formField.onChange(numValue);
+                                    onFieldChange?.(fieldName, numValue);
                                 }}
+                                min={0}
+                                useGrouping={false}
                             />
                         )}
                     />
@@ -307,7 +310,21 @@ const ConfigurationSidebar = ({ formData, setFormData }: { formData: any, setFor
     const { selectedNode, setSelectedNode } = useFlowCanvasStore();
 
     const reactflow = useReactFlow();
-    const node: Node | undefined = selectedNode ? reactflow.getNode(selectedNode) : undefined;
+    
+    // Get node from React Flow - try multiple times if not found immediately (for newly added nodes)
+    const getNode = useCallback((nodeId: string | null): Node | undefined => {
+        if (!nodeId) return undefined;
+        
+        // Try getting from React Flow's nodes
+        const node = reactflow.getNode(nodeId);
+        if (node) return node;
+        
+        // If not found, try getting from all nodes (fallback)
+        const allNodes = reactflow.getNodes();
+        return allNodes.find(n => n.id === nodeId);
+    }, [reactflow]);
+    
+    const node: Node | undefined = selectedNode ? getNode(selectedNode) : undefined;
 
     const [formConfiguration, setFormConfiguration] = useState<any>(null);
 
@@ -317,10 +334,26 @@ const ConfigurationSidebar = ({ formData, setFormData }: { formData: any, setFor
         ? formSchemas[processType] 
         : undefined;
     
+    // Prepare default values, ensuring numbers are properly converted
+    const getDefaultValues = () => {
+        if (!selectedNode) return {};
+        const nodeFormData = formData[selectedNode as string] || {};
+        // Convert autoApproveThreshold to number if it exists
+        if (nodeFormData.autoApproveThreshold !== undefined) {
+            const threshold = nodeFormData.autoApproveThreshold;
+            nodeFormData.autoApproveThreshold = typeof threshold === 'object' && threshold !== null && 'value' in threshold 
+                ? threshold.value 
+                : threshold !== null && threshold !== undefined 
+                    ? Number(threshold) 
+                    : undefined;
+        }
+        return nodeFormData;
+    };
+
     const form = useForm({
         mode: "onChange",
         resolver: formSchema ? zodResolver(formSchema) : undefined,
-        defaultValues: selectedNode ? (formData[selectedNode as string] || {}) : {},
+        defaultValues: getDefaultValues(),
         reValidateMode: "onChange", // Re-validate on change
         shouldFocusError: true, // Focus first error field
     });
@@ -344,16 +377,35 @@ const ConfigurationSidebar = ({ formData, setFormData }: { formData: any, setFor
 
     useEffect(() => {
         if (selectedNode) {
-            if (!node) {
-                setSelectedNode(null);
-                toast.error("Node not found");
-                return;
+            // Try to get node immediately first
+            let currentNode = getNode(selectedNode);
+            
+            // If not found immediately, retry with a small delay (for newly added nodes)
+            if (!currentNode) {
+                const timeoutId = setTimeout(() => {
+                    currentNode = getNode(selectedNode);
+                    if (!currentNode) {
+                        // Only show error if node still doesn't exist after delay
+                        console.warn(`Node ${selectedNode} not found in React Flow after retry`);
+                        // Don't clear selection or show error - node might exist but not synced yet
+                        return;
+                    }
+                    if (currentNode.data?.processType) {
+                        setFormConfiguration(formConfigurations[currentNode.data.processType as keyof typeof formConfigurations]);
+                    }
+                }, 200); // Small delay to allow React Flow to sync
+
+                return () => clearTimeout(timeoutId);
+            } else {
+                // Node found immediately, set configuration
+                if (currentNode.data?.processType) {
+                    setFormConfiguration(formConfigurations[currentNode.data.processType as keyof typeof formConfigurations]);
+                }
             }
-            setFormConfiguration(formConfigurations[node.data.processType as keyof typeof formConfigurations]);
         } else {
             setFormConfiguration(null);
         }
-    }, [selectedNode, node, setSelectedNode]);
+    }, [selectedNode, getNode, setSelectedNode]);
 
     // Separate effect to reset form when selectedNode or formSchema changes
     useEffect(() => {
@@ -368,10 +420,22 @@ const ConfigurationSidebar = ({ formData, setFormData }: { formData: any, setFor
                 formConfig.forEach((fieldConfig: any) => {
                     const schemaFieldName = getFieldName(fieldConfig.label, processType);
                     // Check if data exists with label name or schema name
-                    if (nodeFormData[schemaFieldName] !== undefined) {
-                        convertedFormData[schemaFieldName] = nodeFormData[schemaFieldName];
-                    } else if (nodeFormData[fieldConfig.label] !== undefined) {
-                        convertedFormData[schemaFieldName] = nodeFormData[fieldConfig.label];
+                    let value = nodeFormData[schemaFieldName] !== undefined 
+                        ? nodeFormData[schemaFieldName] 
+                        : nodeFormData[fieldConfig.label] !== undefined 
+                            ? nodeFormData[fieldConfig.label] 
+                            : undefined;
+                    
+                    // Convert number fields properly
+                    if (fieldConfig.type === "number" && value !== undefined) {
+                        if (typeof value === 'object' && value !== null && 'value' in value) {
+                            value = value.value;
+                        }
+                        value = value !== null && value !== undefined && value !== "" ? Number(value) : undefined;
+                    }
+                    
+                    if (value !== undefined) {
+                        convertedFormData[schemaFieldName] = value;
                     }
                 });
             }

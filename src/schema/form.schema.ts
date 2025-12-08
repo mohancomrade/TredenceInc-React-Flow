@@ -22,7 +22,16 @@ export const taskFormSchema = z.object({
 export const approvalFormSchema = z.object({
     title: z.string().min(1, "Title is required"),
     approvalRole: z.enum(["manager", "hrbp", "director"]),
-    autoApproveThreshold: z.number().min(1, "Auto approve threshold is required"),
+    autoApproveThreshold: z.preprocess(
+        (val) => {
+            if (val === null || val === undefined || val === "") return undefined;
+            const num = typeof val === "object" && val !== null && "value" in val ? val.value : val;
+            if (num === null || num === undefined || num === "") return undefined;
+            const converted = Number(num);
+            return isNaN(converted) ? undefined : converted;
+        },
+        z.number().min(1, "Auto approve threshold must be at least 1")
+    ),
 });
 
 export const automationFormSchema = z.object({
